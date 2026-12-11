@@ -1,1 +1,6 @@
-streamlit>=1.41\npandas>=2.2\nopenpyxl>=3.1\nPyMuPDF>=1.25\nPillow>=11\nrequests>=2.32\n
+streamlit>=1.41
+pandas>=2.2
+openpyxl>=3.1
+PyMuPDF>=1.25
+Pillow>=11
+requests>=2.32
