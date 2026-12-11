@@ -14,7 +14,7 @@ def api_key():
 def extract_page(png):
     key=api_key()
     if not key: raise RuntimeError("Add GEMINI_API_KEY in Streamlit app Settings > Secrets.")
-    url=f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={key}"
+    url=f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={key}"
     payload={"contents":[{"parts":[{"text":PROMPT},{"inline_data":{"mime_type":"image/png","data":base64.b64encode(png).decode()}}]}],"generationConfig":{"temperature":0,"responseMimeType":"application/json"}}
     r=requests.post(url,json=payload,timeout=180)
     if not r.ok: raise RuntimeError(f"Gemini API error {r.status_code}: {r.text[:600]}")
