@@ -2,177 +2,150 @@ import io
 import re
 import pandas as pd
 import streamlit as st
+from PIL import Image
+
+# OCR imports
+try:
+    import pytesseract
+    from pdf2image import convert_from_path
+    OCR_OK = True
+except ImportError:
+    OCR_OK = False
 
 st.set_page_config(page_title="Panel Wiring Extractor", layout="wide")
 st.title("Panel Wiring Extractor")
-st.caption("Upload a PDF to extract wiring connection tables")
+st.caption("Upload a wiring diagram PDF (like PNL-201-1.pdf) — extracts connections via OCR")
 
-DEV_RE = re.compile(r"^[A-Za-z]{1,4}\d{0,3}$")
-TERM_RE = re.compile(r"^-?(?:[A-Za-z]{1,3})?\d{1,3}[A-Za-z]?$")
-LINE_RE = re.compile(
-    r"^([A-Za-z]{1,4}\d{0,3})\s+(-?[A-Za-z0-9]{1,8})\s+"
-    r"([A-Za-z]{1,4}\d{0,3})\s+(-?[A-Za-z0-9]{1,8})$"
+# Patterns to look for in OCR text
+CONN_LINE = re.compile(
+    r"^\s*([A-D]\d{2,3})\s*-\s*([A-Za-z0-9.\-]+(?:\s*-\s*[A-Za-z0-9.\-]+)*)\s*$"
 )
+BLOCK_MAP = {"A": "AA", "B": "BA", "C": "CA", "D": "DA"}
 
 
-def clean(x):
-    if x is None:
-        return ""
-    x = str(x).replace("\n", " ").replace("\u00a0", " ")
-    return re.sub(r"\s+", " ", x).strip()
+def parse_dest(dest):
+    """Parse destination like RB.4, EC21, EA-TB4, A2"""
+    dest = dest.strip().replace(" ", "")
+    if not dest:
+        return None
+    m = re.match(r"^([A-Z]{1,4})[.\-]?([0-9A-Za-z]*)$", dest)
+    if m:
+        return m.group(1), m.group(2) or "-"
+    return dest, "-"
 
 
-def is_header(cells):
-    j = " ".join(cells).lower()
-    return ("source" in j and "destination" in j) or \
-           ("device" in j and "terminal" in j)
+def parse_conn_line(line):
+    """Parse 'A01-A2-RB.4' → rows"""
+    m = CONN_LINE.match(line)
+    if not m:
+        return []
+    src_term = m.group(1).strip()
+    rest = m.group(2)
+    # split carefully: keep tokens like RB.4, EA-TB4 as single units
+    # treat single-token segments like A2, A5 as internal terminals
+    parts = re.findall(r"[A-Za-z]{1,4}[.\-]?[A-Za-z0-9]*", rest)
+    if not parts:
+        return []
 
+    src_prefix = src_term[0]
+    src_dev = BLOCK_MAP.get(src_prefix, src_prefix)
 
-def validate(r):
-    ok = (DEV_RE.match(r["source_device"]) and
-          TERM_RE.match(r["source_terminal"]) and
-          DEV_RE.match(r["destination_device"]) and
-          TERM_RE.match(r["destination_terminal"]))
-    return "OK" if ok else "CHECK"
-
-
-def extract_pdfplumber(pdf_bytes):
-    import pdfplumber
     rows = []
-    settings = [
-        {},
-        {"vertical_strategy": "lines", "horizontal_strategy": "lines"},
-        {"vertical_strategy": "text", "horizontal_strategy": "text",
-         "text_tolerance": 2, "intersection_tolerance": 4},
-    ]
-    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        for pno, page in enumerate(pdf.pages, 1):
-            tables = []
-            for cfg in settings:
-                try:
-                    t = page.extract_tables(cfg) if cfg else page.extract_tables()
-                except Exception:
-                    t = []
-                tables = [x for x in t if x and max(len(r) for r in x) >= 4]
-                if tables:
-                    break
-
-            if tables:
-                for tbl in tables:
-                    for raw in tbl:
-                        cells = [clean(c) for c in (raw or [])]
-                        if len(cells) < 4 or is_header(cells):
-                            continue
-                        rec = dict(zip(
-                            ["source_device", "source_terminal",
-                             "destination_device", "destination_terminal"],
-                            cells[:4]))
-                        if not all(rec.values()):
-                            continue
-                        rec["page"] = pno
-                        rec["flag"] = validate(rec)
-                        rows.append(rec)
-            else:
-                txt = page.extract_text() or ""
-                for line in txt.splitlines():
-                    m = LINE_RE.match(clean(line))
-                    if m:
-                        rec = dict(zip(
-                            ["source_device", "source_terminal",
-                             "destination_device", "destination_terminal"],
-                            m.groups()))
-                        rec["page"] = pno
-                        rec["flag"] = validate(rec)
-                        rows.append(rec)
-
-    df = pd.DataFrame(rows)
-    if df.empty:
-        return df
-    df = df.drop_duplicates(subset=["source_device", "source_terminal",
-                                    "destination_device", "destination_terminal"])
-    return df.sort_values("page", kind="stable").reset_index(drop=True)
+    for part in parts:
+        d = parse_dest(part)
+        if not d:
+            continue
+        dest_dev, dest_term = d
+        rows.append({
+            "source_device": src_dev,
+            "source_terminal": "-" + src_term,
+            "destination_device": dest_dev,
+            "destination_terminal": dest_term,
+        })
+    return rows
 
 
-def extract_pymupdf(pdf_bytes):
-    import pymupdf
-    rows = []
-    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
-    try:
-        for pno, page in enumerate(doc, 1):
-            txt = page.get_text()
-            for line in txt.splitlines():
-                m = LINE_RE.match(clean(line))
-                if m:
-                    rec = dict(zip(
-                        ["source_device", "source_terminal",
-                         "destination_device", "destination_terminal"],
-                        m.groups()))
-                    rec["page"] = pno
-                    rec["flag"] = validate(rec)
-                    rows.append(rec)
-    finally:
-        doc.close()
+def ocr_pdf(pdf_bytes, dpi=300):
+    """Convert PDF to images → OCR → extract connection lines"""
+    images = convert_from_path(io.BytesIO(pdf_bytes), dpi=dpi)
+    all_rows = []
+    raw_lines = []
 
-    df = pd.DataFrame(rows)
-    if df.empty:
-        return df
-    return df.drop_duplicates(subset=["source_device", "source_terminal",
-                                      "destination_device", "destination_terminal"]).reset_index(drop=True)
+    for pno, pil in enumerate(images, 1):
+        # Upscale for better small-text OCR
+        img = pil.convert("L").resize(
+            (pil.width * 2, pil.height * 2), Image.LANCZOS
+        )
+        txt = pytesseract.image_to_string(
+            img, config="--oem 3 --psm 6"
+        )
+        for line in txt.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if re.match(r"^[A-D]\d{2,3}-", line):
+                raw_lines.append({"page": pno, "raw": line})
+                for r in parse_conn_line(line):
+                    r["page"] = pno
+                    all_rows.append(r)
+
+    return pd.DataFrame(all_rows), pd.DataFrame(raw_lines)
 
 
-st.sidebar.header("Settings")
-method = st.sidebar.radio(
-    "Extraction method",
-    ["Auto", "pdfplumber (text tables)", "pymupdf (text fallback)"]
-)
+# ---------- UI ----------
+if not OCR_OK:
+    st.error(
+        "OCR packages missing. Add to requirements.txt:\n"
+        "```\npytesseract\npdf2image\nopencv-python-headless\npillow\n```\n"
+        "And packages.txt:\n"
+        "```\npoppler-utils\ntesseract-ocr\ntesseract-ocr-eng\n```"
+    )
+    st.stop()
 
-files = st.file_uploader("Upload PDF(s)", type=["pdf"], accept_multiple_files=True)
+dpi = st.sidebar.slider("OCR DPI", 200, 400, 300, 50)
+
+files = st.file_uploader("Upload wiring diagram PDF(s)", type=["pdf"],
+                         accept_multiple_files=True)
 
 if files:
-    frames = []
+    all_conn, all_raw = [], []
     for f in files:
-        with st.spinner(f"Processing {f.name}..."):
+        with st.spinner(f"OCR: {f.name} (DPI={dpi}) — may take 30-60s..."):
             data = f.read()
-            df = pd.DataFrame()
-            errors = []
-
-            if method in ("Auto", "pdfplumber (text tables)"):
-                try:
-                    df = extract_pdfplumber(data)
-                except Exception as e:
-                    errors.append(f"pdfplumber error: {e}")
-
-            if df.empty and method in ("Auto", "pymupdf (text fallback)"):
-                try:
-                    df = extract_pymupdf(data)
-                except Exception as e:
-                    errors.append(f"pymupdf error: {e}")
-
+            try:
+                df, raw = ocr_pdf(data, dpi=dpi)
+            except Exception as e:
+                st.error(f"{f.name}: {e}")
+                continue
             if not df.empty:
                 df.insert(0, "file", f.name)
-                frames.append(df)
-            elif errors:
-                st.warning(f"{f.name}: " + " | ".join(errors))
+                all_conn.append(df)
+            if not raw.empty:
+                raw.insert(0, "file", f.name)
+                all_raw.append(raw)
 
-    if frames:
-        out = pd.concat(frames, ignore_index=True)
-        st.subheader(f"Connections found: {len(out)}")
+    if all_conn:
+        out = pd.concat(all_conn, ignore_index=True)
+        out = out.drop_duplicates(
+            subset=["source_device", "source_terminal",
+                    "destination_device", "destination_terminal"]
+        ).reset_index(drop=True)
+
+        st.subheader(f"Connections parsed: {len(out)}")
         st.dataframe(out, width="stretch", height=420)
 
         buf = io.BytesIO()
         with pd.ExcelWriter(buf, engine="openpyxl") as xl:
             out.to_excel(xl, sheet_name="Connections", index=False)
-        st.download_button(
-            "Download Excel",
-            buf.getvalue(),
-            "connections.xlsx",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-        st.download_button(
-            "Download CSV",
-            out.to_csv(index=False).encode("utf-8"),
-            "connections.csv",
-            "text/csv",
-        )
-    else:
-        st.error("No connections found. Try a different extraction method or check the PDF.")
+        st.download_button("Download Excel", buf.getvalue(), "connections.xlsx")
+
+    if all_raw:
+        raw = pd.concat(all_raw, ignore_index=True)
+        with st.expander(f"Raw OCR lines (verify): {len(raw)}"):
+            st.dataframe(raw, width="stretch", height=300)
+            st.download_button("Download raw lines CSV",
+                               raw.to_csv(index=False).encode("utf-8"),
+                               "raw_lines.csv", "text/csv")
+
+    if not all_conn and not all_raw:
+        st.error("Kuch nahi mila. DPI barha kar dekhein (400).")
