@@ -390,13 +390,6 @@ venv/
 
 Scanned/digital wiring PDFs se electrical connections aur terminal labels extract karta hai.
 
-## Features
-- 📄 Text-based PDFs → instant extraction
-- 🔍 Scanned PDFs → Tesseract OCR
-- 🏷️ Diagram pages → terminal labels
-- 📊 Export: Excel / CSV
-- 🌐 Streamlit UI
-
 ## Run in Codespaces
 1. Code → Codespaces → Create
 2. `streamlit run app.py`
