@@ -1,6 +1,5 @@
-streamlit>=1.41
-pandas>=2.2
-openpyxl>=3.1
-PyMuPDF>=1.25
-Pillow>=11
-requests>=2.32
+streamlit
+pandas
+openpyxl
+pdfplumber
+pymupdf
